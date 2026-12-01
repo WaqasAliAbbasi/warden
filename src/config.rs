@@ -26,6 +26,20 @@ pub struct Resource {
     pub scopes: Vec<String>,
 }
 
+impl Resource {
+    /// The app's own web sign-in: it's a built-in client whose client_id is its origin.
+    pub fn origin(&self) -> String {
+        Url::parse(&self.url)
+            .expect("validated at boot")
+            .origin()
+            .ascii_serialization()
+    }
+
+    pub fn callback(&self) -> String {
+        format!("{}/auth/callback", self.origin())
+    }
+}
+
 impl Config {
     pub fn from_env() -> Result<Self, String> {
         Self::from_lookup(|k| std::env::var(k).ok())

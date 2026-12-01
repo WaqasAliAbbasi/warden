@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 use url::Url;
 use webauthn_rs::prelude::PublicKeyCredential;
 
-use crate::clients::{self, redirect_allowed};
+use crate::clients;
 use crate::keys::{ACCESS_TOKEN_TTL_SECS, AccessClaims};
 use crate::util::{b64url, escape_html, hash, now, random_token};
 use crate::web::{AppState, oauth_error};
@@ -53,7 +53,7 @@ pub async fn authorize(
         Err(e) => return pages::error(StatusCode::BAD_REQUEST, &e),
     };
     let redirect_uri = get("redirect_uri");
-    if !redirect_allowed(&client.redirect_uris, redirect_uri) {
+    if !client.allows_redirect(redirect_uri) {
         return pages::error(
             StatusCode::BAD_REQUEST,
             "This redirect address isn't registered for the app that sent you here.",
@@ -86,6 +86,9 @@ pub async fn authorize(
     let Some(app) = state.resources.iter().find(|r| r.url == get("resource")) else {
         return back("invalid_target");
     };
+    if client.resource.as_ref().is_some_and(|own| *own != app.url) {
+        return back("invalid_target");
+    }
     // The app's scopes that were asked for, or all of them if none were.
     let requested: Vec<&str> = get("scope").split(' ').filter(|s| !s.is_empty()).collect();
     let scope: Vec<&str> = app
@@ -208,16 +211,31 @@ pub async fn consent_page(State(state): State<AppState>, Query(q): Query<Request
             .unwrap_or_default(),
     );
     let scope = escape_html(&req.scope);
+    let sign_in = state.resources.iter().any(|r| r.origin() == req.client_id);
+    let (title, body) = if sign_in {
+        (
+            "Sign in",
+            format!(
+                r#"<h1>Sign in to {app}</h1>
+                <p>You'll go back to <strong>{dest}</strong>.</p>
+                <div class="actions"><button id="deny">Cancel</button><button id="approve" class="primary">Sign in with passkey</button></div>"#
+            ),
+        )
+    } else {
+        (
+            "Approve access",
+            format!(
+                r#"<h1>Allow {name} to use {app}?</h1>
+                <p>It's asking for <code>{scope}</code>.</p>
+                <p>Approving sends you back to <strong>{dest}</strong>. Only approve if you just started connecting from there.</p>
+                <div class="actions"><button id="deny">Deny</button><button id="approve" class="primary">Approve with passkey</button></div>"#
+            ),
+        )
+    };
     pages::page(
-        "Approve access",
+        title,
         &[("page", "consent"), ("request", &q.request)],
-        &format!(
-            r#"<h1>Allow {name} to use {app}?</h1>
-            <p>It's asking for <code>{scope}</code>.</p>
-            <p>Approving sends you back to <strong>{dest}</strong>. Only approve if you just started connecting from there.</p>
-            <div class="actions"><button id="deny">Deny</button><button id="approve" class="primary">Approve with passkey</button></div>
-            <p id="status" role="status"></p>"#
-        ),
+        &format!(r#"{body}<p id="status" role="status"></p>"#),
     )
 }
 
