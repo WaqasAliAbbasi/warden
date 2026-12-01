@@ -1,0 +1,32 @@
+name: deploy
+
+# Pushing to main deploys, via hub's reusable workflow (see hub's docs/new-project.md).
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-warden
+  cancel-in-progress: false
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --locked
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo fmt --check
+
+  deploy:
+    needs: test
+    uses: WaqasAliAbbasi/hub/.github/workflows/deploy.yml@main
+    with:
+      project: warden
+      host: warden.waqasali.dev
+      health-path: /health
+    permissions:
+      contents: read
+      packages: write
+      id-token: write

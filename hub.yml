@@ -1,0 +1,27 @@
+name: warden
+
+# The one OAuth server for the apps on hub. Its SQLite (users, passkeys, clients, refresh tokens) is the only state;
+# apps verify its access tokens offline against /jwks.json.
+services:
+  web:
+    image: ghcr.io/waqasaliabbasi/warden:${IMAGE_TAG}
+    # SIGNING_KEY (and SETUP_CODE while adding a passkey), from secrets.enc.env.
+    secrets: true
+    environment:
+      PORT: 3000
+      # The OAuth issuer: every app compares tokens' `iss` to this exact string.
+      PUBLIC_URL: https://warden.waqasali.dev
+      DB_PATH: /app/data/warden.db
+      # The apps that accept warden's tokens: url is each app's MCP endpoint exactly as its protected resource
+      # metadata names it (tokens carry it as `aud`). Add life and woodshed here as they move over.
+      RESOURCES: '[{"name":"mailbox","url":"https://mailbox.waqasali.dev/mcp","scopes":["mailbox:read","mailbox:write"]}]'
+    data:
+      # Backed up: losing it means re-enrolling passkeys and reconnecting every client.
+      /app/data: .
+    user: "1000:1000"
+    read_only: true
+    routes:
+      # No admin-auth: a basic-auth 401 would break the OAuth handshake.
+      - hosts: [warden.waqasali.dev]
+        port: 3000
+    mem_limit: 64m
