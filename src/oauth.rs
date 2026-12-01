@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use axum::Json;
 use axum::extract::{Form, Query, State};
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Redirect, Response};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::Deserialize;
@@ -25,7 +25,40 @@ const MAX_PENDING_REQUESTS: i64 = 1000;
 const CODE_TTL_SECS: i64 = 2 * 60;
 /// Sliding: each refresh extends it, so an unused connection lapses after this long.
 const REFRESH_TTL_SECS: i64 = 90 * 24 * 3600;
-const EXPIRED: &str = "This request has expired. Go back to the app and connect again.";
+const EXPIRED: &str = "This request has expired, or was started in another browser. Go back to the app and connect again.";
+
+/// A pending request answers only to the browser that started it. Otherwise anyone could start connecting their own
+/// client, stop at the consent page and send its link to the owner, whose approval would then reach that client.
+fn browser_cookie(state: &AppState) -> &'static str {
+    if state.issuer.starts_with("https://") {
+        "__Host-warden-browser"
+    } else {
+        "warden-browser" // __Host- needs Secure, which http://localhost can't set
+    }
+}
+
+/// The browser's cookie, if it has one of the shape warden sets.
+fn browser_token<'a>(state: &AppState, headers: &'a HeaderMap) -> Option<&'a str> {
+    let name = browser_cookie(state);
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .filter_map(|pair| pair.trim().split_once('='))
+        .find(|(k, _)| *k == name)
+        .map(|(_, v)| v)
+        .filter(|v| {
+            v.len() == 43
+                && v.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+        })
+}
+
+/// What a request stores and is looked up by: the cookie's hash.
+fn browser(state: &AppState, headers: &HeaderMap) -> Option<String> {
+    browser_token(state, headers).map(hash)
+}
 
 fn pkce_ok(verifier: &str, challenge: &str) -> bool {
     (43..=128).contains(&verifier.len())
@@ -45,6 +78,7 @@ fn with_query(redirect_uri: &str, pairs: &[(&str, &str)]) -> String {
 /// GET /authorize. Until the client and redirect_uri check out, errors are shown here, never redirected.
 pub async fn authorize(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
     let get = |k: &str| q.get(k).map(String::as_str).unwrap_or_default();
@@ -113,13 +147,27 @@ pub async fn authorize(
         return back("temporarily_unavailable");
     }
     let id = random_token();
+    let token = browser_token(&state, &headers).map_or_else(random_token, str::to_owned);
     db.execute(
-            "INSERT INTO authorization_requests (id, client_id, client_name, redirect_uri, code_challenge, scope, resource, state, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            params![id, client.client_id, client.client_name, redirect_uri, challenge, scope.join(" "), app.url, q.get("state"), now()],
+            "INSERT INTO authorization_requests (id, client_id, client_name, redirect_uri, code_challenge, scope, resource, state, created_at, browser)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            params![id, client.client_id, client.client_name, redirect_uri, challenge, scope.join(" "), app.url, q.get("state"), now(), hash(&token)],
         )
         .expect("authorization_requests insert");
-    Redirect::to(&format!("/consent?request={id}")).into_response()
+    let secure = if state.issuer.starts_with("https://") {
+        "; Secure"
+    } else {
+        ""
+    };
+    let cookie = format!(
+        "{}={token}; Path=/; Max-Age={REQUEST_TTL_SECS}; HttpOnly; SameSite=Lax{secure}",
+        browser_cookie(&state)
+    );
+    (
+        [(header::SET_COOKIE, cookie)],
+        Redirect::to(&format!("/consent?request={id}")),
+    )
+        .into_response()
 }
 
 struct AuthRequest {
@@ -148,23 +196,31 @@ impl AuthRequest {
         })
     }
 
-    fn find(db: &Connection, id: &str) -> Option<Self> {
+    fn find(db: &Connection, id: &str, browser: Option<&str>) -> Option<Self> {
         let sql = format!(
-            "SELECT {REQUEST_COLUMNS} FROM authorization_requests WHERE id = ? AND created_at > ?"
+            "SELECT {REQUEST_COLUMNS} FROM authorization_requests WHERE id = ? AND created_at > ? AND browser = ?"
         );
-        db.query_row(&sql, params![id, now() - REQUEST_TTL_SECS], Self::from_row)
-            .optional()
-            .expect("authorization_requests query")
+        db.query_row(
+            &sql,
+            params![id, now() - REQUEST_TTL_SECS, browser?],
+            Self::from_row,
+        )
+        .optional()
+        .expect("authorization_requests query")
     }
 
     /// Deleting is what makes a request single-use: only one caller gets the row.
-    fn take(db: &Connection, id: &str) -> Option<Self> {
+    fn take(db: &Connection, id: &str, browser: Option<&str>) -> Option<Self> {
         let sql = format!(
-            "DELETE FROM authorization_requests WHERE id = ? AND created_at > ? RETURNING {REQUEST_COLUMNS}"
+            "DELETE FROM authorization_requests WHERE id = ? AND created_at > ? AND browser = ? RETURNING {REQUEST_COLUMNS}"
         );
-        db.query_row(&sql, params![id, now() - REQUEST_TTL_SECS], Self::from_row)
-            .optional()
-            .expect("authorization_requests delete")
+        db.query_row(
+            &sql,
+            params![id, now() - REQUEST_TTL_SECS, browser?],
+            Self::from_row,
+        )
+        .optional()
+        .expect("authorization_requests delete")
     }
 
     fn back(&self, issuer: &str, pairs: &[(&str, &str)]) -> Json<Value> {
@@ -186,8 +242,13 @@ fn expired() -> Response {
     (StatusCode::BAD_REQUEST, Json(json!({ "error": EXPIRED }))).into_response()
 }
 
-pub async fn consent_page(State(state): State<AppState>, Query(q): Query<RequestId>) -> Response {
-    let Some(req) = AuthRequest::find(&state.db(), &q.request) else {
+pub async fn consent_page(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<RequestId>,
+) -> Response {
+    let browser = browser(&state, &headers);
+    let Some(req) = AuthRequest::find(&state.db(), &q.request, browser.as_deref()) else {
         return pages::error(StatusCode::BAD_REQUEST, EXPIRED);
     };
     let name = escape_html(
@@ -239,8 +300,13 @@ pub async fn consent_page(State(state): State<AppState>, Query(q): Query<Request
     )
 }
 
-pub async fn consent_start(State(state): State<AppState>, Json(body): Json<RequestId>) -> Response {
-    if AuthRequest::find(&state.db(), &body.request).is_none() {
+pub async fn consent_start(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<RequestId>,
+) -> Response {
+    let browser = browser(&state, &headers);
+    if AuthRequest::find(&state.db(), &body.request, browser.as_deref()).is_none() {
         return expired();
     }
     passkeys::start_login(&state, &body.request)
@@ -254,6 +320,7 @@ pub struct ConsentFinish {
 
 pub async fn consent_finish(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(body): Json<ConsentFinish>,
 ) -> Response {
     let user_id = match passkeys::finish_login(&state, &body.request, &body.credential) {
@@ -261,7 +328,8 @@ pub async fn consent_finish(
         Err(res) => return res,
     };
     let db = state.db();
-    let Some(req) = AuthRequest::take(&db, &body.request) else {
+    let Some(req) = AuthRequest::take(&db, &body.request, browser(&state, &headers).as_deref())
+    else {
         return expired();
     };
     let code = random_token();
@@ -275,8 +343,13 @@ pub async fn consent_finish(
     req.back(&state.issuer, &[("code", &code)]).into_response()
 }
 
-pub async fn consent_deny(State(state): State<AppState>, Json(body): Json<RequestId>) -> Response {
-    match AuthRequest::take(&state.db(), &body.request) {
+pub async fn consent_deny(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<RequestId>,
+) -> Response {
+    let browser = browser(&state, &headers);
+    match AuthRequest::take(&state.db(), &body.request, browser.as_deref()) {
         Some(req) => req
             .back(&state.issuer, &[("error", "access_denied")])
             .into_response(),
