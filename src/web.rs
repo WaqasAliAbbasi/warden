@@ -150,8 +150,7 @@ fn client_address(headers: &HeaderMap) -> String {
         .filter_map(|v| v.to_str().ok())
         .flat_map(|v| v.split(','))
         .map(str::trim)
-        .filter(|a| !a.is_empty())
-        .next_back()
+        .rfind(|a| !a.is_empty())
         .unwrap_or("direct")
         .to_string()
 }
