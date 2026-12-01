@@ -13,8 +13,11 @@ services:
       PUBLIC_URL: https://warden.waqasali.dev
       DB_PATH: /app/data/warden.db
       # The apps that accept warden's tokens: url is each app's MCP endpoint exactly as its protected resource
-      # metadata names it (tokens carry it as `aud`). Add life and woodshed here as they move over.
-      RESOURCES: '[{"name":"mailbox","url":"https://mailbox.waqasali.dev/mcp","scopes":["mailbox:read","mailbox:write"]}]'
+      # metadata names it (tokens carry it as `aud`).
+      RESOURCES: >-
+        [{"name":"life","url":"https://life.waqasali.dev/mcp","scopes":["life:all"]},
+         {"name":"woodshed","url":"https://woodshed.waqasali.dev/mcp","scopes":["woodshed:all"]},
+         {"name":"mailbox","url":"https://mailbox.waqasali.dev/mcp","scopes":["mailbox:read","mailbox:write"]}]
     data:
       # Backed up: losing it means re-enrolling passkeys and reconnecting every client.
       /app/data: .

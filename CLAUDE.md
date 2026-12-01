@@ -14,5 +14,5 @@ Rules:
 - This is security code: keep it small. No feature without a need, no config without a reason.
 - Every refusal on an auth path gets a test; trivial code doesn't.
 - Codes and tokens only as hashes. Every access token has exactly one `aud`. PKCE S256 only. Redirects only to
-  Claude's hosts or loopback, exact match.
+  Claude's callback URLs or loopback, exact match.
 - Comments say why, not what.

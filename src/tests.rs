@@ -216,6 +216,10 @@ async fn registration_requires_safe_redirect_uris() {
         json!({ "redirect_uris": [] }),
         json!({ "redirect_uris": ["http://claude.ai/cb"] }),
         json!({ "redirect_uris": ["https://claude.ai/cb#x"] }),
+        // On Claude's host but not its callback: any page there that leaks its URL would leak the code.
+        json!({ "redirect_uris": ["https://claude.ai/cb"] }),
+        json!({ "redirect_uris": ["https://claude.com/login?next=https://evil.example"] }),
+        json!({ "redirect_uris": [format!("{CALLBACK}?x=1")] }),
     ] {
         assert_eq!(
             app.post_json("/register", bad.clone()).await.status,
@@ -466,4 +470,48 @@ async fn setup_needs_the_code_and_asks_for_a_discoverable_passkey() {
         res["options"]["publicKey"]["authenticatorSelection"]["residentKey"],
         "required"
     );
+}
+
+#[tokio::test]
+async fn an_app_signs_in_only_to_itself_and_only_back_to_its_callback() {
+    let app = App::new();
+    let (own, callback) = (
+        "https://mailbox.example",
+        "https://mailbox.example/auth/callback",
+    );
+    let consent = app
+        .authorize(own, &[("redirect_uri", callback)])
+        .await
+        .location();
+    assert_eq!(consent.path(), "/consent");
+    let page = app
+        .get(&format!("/consent?{}", consent.query().unwrap()))
+        .await;
+    assert!(
+        String::from_utf8(page.body)
+            .unwrap()
+            .contains("Sign in to mailbox")
+    );
+
+    let other_app = app
+        .authorize(
+            own,
+            &[
+                ("redirect_uri", callback),
+                ("resource", "https://life.example/mcp"),
+            ],
+        )
+        .await;
+    assert_eq!(
+        param(&other_app.location(), "error").as_deref(),
+        Some("invalid_target")
+    );
+    for elsewhere in ["https://mailbox.example/other", CALLBACK] {
+        assert_eq!(
+            app.authorize(own, &[("redirect_uri", elsewhere)])
+                .await
+                .status,
+            StatusCode::BAD_REQUEST
+        );
+    }
 }

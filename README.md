@@ -1,7 +1,8 @@
 # warden
 
-One OAuth 2.1 authorization server for the apps on hub (mailbox now; life and woodshed later). Claude connects to an
-app's `/mcp`, is sent here to approve with a passkey, and gets a token that works for that one app only.
+The only sign-in for the apps on hub (life, woodshed, mailbox), for Claude and for their web apps alike. Claude connects
+to an app's `/mcp`, is sent here to approve with a passkey, and gets a token that works for that one app only. An app's
+web page does the same through its own `/auth/login`. The apps keep no passwords, sessions or OAuth state.
 
 ```
 Claude ──/mcp──► app: verifies tokens offline, keeps no auth state
@@ -13,9 +14,11 @@ Claude ──/mcp──► app: verifies tokens offline, keeps no auth state
 
 - **Approving is signing in.** No passwords, sessions or cookies: "Approve" on the consent page is a passkey check
   (user verification required) bound to that one request.
-- **Approvals only go to Claude.** Redirect URIs must be on claude.ai or claude.com (or loopback, for Claude Code), and
-  match exactly. Metadata documents (CIMD) are fetched only from those hosts, with no redirects, a 5 s timeout and a
-  16 KB cap.
+- **Approvals only go to Claude or the app itself.** Redirect URIs must be Claude's callback
+  (`https://claude.ai/api/mcp/auth_callback` or its claude.com twin) or loopback (for Claude Code), and match exactly.
+  Each app in `RESOURCES` is also a built-in client (client_id = its origin) whose only redirect is its own
+  `/auth/callback`, and which can only get tokens for itself. Metadata documents (CIMD) are fetched only
+  from those hosts, with no redirects, a 5 s timeout and a 16 KB cap.
 - **Tokens are narrow.** Access tokens are EdDSA JWTs (`typ: at+jwt`), valid 10 minutes, with `aud` set to one app's
   MCP URL. Codes work once (deleted on first use, even if the exchange fails) and need the PKCE S256 verifier.
 - **Refresh tokens rotate.** A refresh token presented twice means it was copied, so the whole grant is revoked.
