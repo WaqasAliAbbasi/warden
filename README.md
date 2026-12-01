@@ -14,6 +14,8 @@ Claude ──/mcp──► app: verifies tokens offline, keeps no auth state
 
 - **Approving is signing in.** No passwords, sessions or cookies: "Approve" on the consent page is a passkey check
   (user verification required) bound to that one request.
+- **An approval page works only in the browser that opened it.** `/authorize` sets a cookie and the request
+  answers only to it, so a consent link someone else started and forwarded to you can't be approved.
 - **Approvals only go to Claude or the app itself.** Redirect URIs must be Claude's callback
   (`https://claude.ai/api/mcp/auth_callback` or its claude.com twin) or loopback (for Claude Code), and match exactly.
   Each app in `RESOURCES` is also a built-in client (client_id = its origin) whose only redirect is its own

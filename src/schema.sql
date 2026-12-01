@@ -32,7 +32,8 @@ CREATE TABLE IF NOT EXISTS authorization_requests (
   scope           TEXT NOT NULL,
   resource        TEXT NOT NULL,
   state           TEXT,
-  created_at      INTEGER NOT NULL
+  created_at      INTEGER NOT NULL,
+  browser         TEXT NOT NULL DEFAULT '' -- hash of the cookie of the browser that started it (oauth.rs)
 );
 
 CREATE TABLE IF NOT EXISTS authorization_codes (

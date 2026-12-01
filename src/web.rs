@@ -1,8 +1,10 @@
+use std::collections::HashMap;
 use std::ops::Deref;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use axum::extract::{DefaultBodyLimit, Request, State};
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -28,6 +30,7 @@ pub struct Inner {
     pub ceremonies: Ceremonies,
     pub http: reqwest::Client,
     db: Mutex<Connection>,
+    limits: Mutex<HashMap<String, (Instant, u32)>>,
 }
 
 impl Deref for AppState {
@@ -57,25 +60,35 @@ impl AppState {
             ceremonies: Ceremonies::default(),
             http: clients::http_client(),
             db: Mutex::new(db),
+            limits: Mutex::default(),
         }))
     }
 }
 
+/// Per address, across the routes that store something or start a ceremony for anyone who asks. The global caps
+/// behind them (pending requests, registrations, ceremonies) are what one address could otherwise use up.
+const LIMIT_PER_WINDOW: u32 = 60;
+const LIMIT_WINDOW: Duration = Duration::from_secs(10 * 60);
+const MAX_TRACKED: usize = 10_000;
+
 pub fn router(state: AppState) -> Router {
+    let limited = Router::new()
+        .route("/register", post(clients::register))
+        .route("/authorize", get(oauth::authorize))
+        .route("/consent/start", post(oauth::consent_start))
+        .route("/setup/start", post(passkeys::setup_start))
+        .route_layer(middleware::from_fn_with_state(state.clone(), per_address));
     Router::new()
+        .merge(limited)
         .route("/health", get(health))
         .route("/.well-known/oauth-authorization-server", get(metadata))
         .route("/jwks.json", get(jwks))
-        .route("/register", post(clients::register))
-        .route("/authorize", get(oauth::authorize))
         .route("/consent", get(oauth::consent_page))
-        .route("/consent/start", post(oauth::consent_start))
         .route("/consent/finish", post(oauth::consent_finish))
         .route("/consent/deny", post(oauth::consent_deny))
         .route("/token", post(oauth::token))
         .route("/revoke", post(oauth::revoke))
         .route("/setup", get(passkeys::setup_page))
-        .route("/setup/start", post(passkeys::setup_start))
         .route("/setup/finish", post(passkeys::setup_finish))
         .route("/static/app.js", get(pages::script))
         .route("/static/app.css", get(pages::stylesheet))
@@ -127,6 +140,56 @@ async fn jwks(State(state): State<AppState>) -> Response {
         Json(state.keys.jwks()),
     )
         .into_response()
+}
+
+/// Traefik sets X-Forwarded-For; its last entry is the address Traefik saw, whatever the client sent before it.
+fn client_address(headers: &HeaderMap) -> String {
+    headers
+        .get_all("x-forwarded-for")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .map(str::trim)
+        .filter(|a| !a.is_empty())
+        .next_back()
+        .unwrap_or("direct")
+        .to_string()
+}
+
+async fn per_address(State(state): State<AppState>, req: Request, next: Next) -> Response {
+    let address = client_address(req.headers());
+    let allowed = {
+        let mut limits = state.limits.lock().unwrap_or_else(|p| p.into_inner());
+        if limits.len() >= MAX_TRACKED {
+            limits.retain(|_, (start, _)| start.elapsed() < LIMIT_WINDOW);
+        }
+        let full = limits.len() >= MAX_TRACKED;
+        match limits.get_mut(&address) {
+            Some((start, count)) if start.elapsed() < LIMIT_WINDOW => {
+                *count += 1;
+                *count <= LIMIT_PER_WINDOW
+            }
+            // Full of live entries: past here only the global caps apply.
+            None if full => true,
+            _ => {
+                limits.insert(address, (Instant::now(), 1));
+                true
+            }
+        }
+    };
+    if allowed {
+        return next.run(req).await;
+    }
+    const BUSY: &str = "Too many requests from your network. Wait a few minutes and try again.";
+    if req.method() == Method::GET {
+        pages::error(StatusCode::TOO_MANY_REQUESTS, BUSY)
+    } else {
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({ "error": BUSY })),
+        )
+            .into_response()
+    }
 }
 
 /// Locked down by default; pages set their own, slightly looser, CSP.

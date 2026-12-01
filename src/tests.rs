@@ -20,6 +20,8 @@ const CALLBACK: &str = "https://claude.ai/api/mcp/auth_callback";
 struct App {
     router: Router,
     state: AppState,
+    /// The browser's cookie, as /authorize set it.
+    cookie: std::sync::Mutex<Option<String>>,
 }
 
 struct Res {
@@ -77,12 +79,26 @@ impl App {
         App {
             router: router(state.clone()),
             state,
+            cookie: Default::default(),
         }
     }
 
-    async fn send(&self, req: Request<Body>) -> Res {
+    /// Another browser: one a consent link was forwarded to.
+    fn forget_cookie(&self) -> Option<String> {
+        self.cookie.lock().unwrap().take()
+    }
+
+    async fn send(&self, mut req: Request<Body>) -> Res {
+        if let Some(cookie) = self.cookie.lock().unwrap().clone() {
+            req.headers_mut()
+                .insert(header::COOKIE, cookie.parse().unwrap());
+        }
         let res = self.router.clone().oneshot(req).await.unwrap();
         let (status, headers) = (res.status(), res.headers().clone());
+        if let Some(set) = headers.get(header::SET_COOKIE) {
+            let pair = set.to_str().unwrap().split(';').next().unwrap();
+            *self.cookie.lock().unwrap() = Some(pair.to_string());
+        }
         Res {
             status,
             headers,
@@ -310,6 +326,107 @@ async fn approval_needs_a_started_ceremony_and_a_known_passkey() {
         app.post_json("/consent/finish", finish).await.status,
         StatusCode::UNAUTHORIZED
     );
+}
+
+#[tokio::test]
+async fn a_forwarded_consent_link_is_refused() {
+    let app = App::new();
+    let client = app.register("Claude").await;
+    let request = app.request_id(&client).await;
+    let cookie = app.forget_cookie().unwrap();
+    assert!(cookie.starts_with("__Host-warden-browser="));
+
+    // Someone else's browser: no cookie, then a cookie of its own.
+    for other in [
+        None,
+        Some(format!(
+            "__Host-warden-browser={}",
+            crate::util::random_token()
+        )),
+    ] {
+        *app.cookie.lock().unwrap() = other;
+        let page = app.get(&format!("/consent?request={request}")).await;
+        assert_eq!(page.status, StatusCode::BAD_REQUEST);
+        for path in ["/consent/start", "/consent/deny"] {
+            let res = app.post_json(path, json!({ "request": request })).await;
+            assert_eq!(res.status, StatusCode::BAD_REQUEST, "{path}");
+        }
+    }
+
+    // Still there for the browser that started it.
+    *app.cookie.lock().unwrap() = Some(cookie);
+    let page = app.get(&format!("/consent?request={request}")).await;
+    assert_eq!(page.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_browser_keeps_its_cookie_across_requests() {
+    let app = App::new();
+    let client = app.register("Claude").await;
+    let first = app.request_id(&client).await;
+    let cookie = app.cookie.lock().unwrap().clone();
+    let second = app.request_id(&client).await;
+    assert_eq!(*app.cookie.lock().unwrap(), cookie);
+    // Two flows started in one browser both stay approvable there.
+    for request in [first, second] {
+        let page = app.get(&format!("/consent?request={request}")).await;
+        assert_eq!(page.status, StatusCode::OK);
+    }
+}
+
+#[test]
+fn an_older_database_gains_the_browser_column() {
+    let path = std::env::temp_dir().join(format!("warden-{}.db", crate::util::random_token()));
+    let old = rusqlite::Connection::open(&path).unwrap();
+    old.execute_batch(
+        "CREATE TABLE authorization_requests (id TEXT PRIMARY KEY, client_id TEXT NOT NULL, client_name TEXT,
+         redirect_uri TEXT NOT NULL, code_challenge TEXT NOT NULL, scope TEXT NOT NULL, resource TEXT NOT NULL,
+         state TEXT, created_at INTEGER NOT NULL);
+         INSERT INTO authorization_requests VALUES ('r', 'c', NULL, 'u', 'x', 's', 'res', NULL, 0);",
+    )
+    .unwrap();
+    drop(old);
+    let db = crate::db::open(path.to_str().unwrap()).unwrap();
+    let browser: String = db
+        .query_row(
+            "SELECT browser FROM authorization_requests WHERE id = 'r'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(browser, "");
+    drop(db);
+    crate::db::open(path.to_str().unwrap()).unwrap(); // and boots again
+    std::fs::remove_file(path).unwrap();
+}
+
+#[tokio::test]
+async fn one_address_cant_use_up_the_global_caps() {
+    let app = App::new();
+    let from = |address: &str| {
+        Request::post("/consent/start")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("x-forwarded-for", format!("1.2.3.4, {address}"))
+            .body(json!({ "request": "nope" }).to_string().into())
+            .unwrap()
+    };
+    for _ in 0..60 {
+        assert_eq!(
+            app.send(from("10.0.0.1")).await.status,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    assert_eq!(
+        app.send(from("10.0.0.1")).await.status,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    // Keyed by what Traefik saw (the last entry), not what the client claimed before it.
+    assert_eq!(
+        app.send(from("10.0.0.2")).await.status,
+        StatusCode::BAD_REQUEST
+    );
+    // Unlimited routes aren't counted.
+    assert_eq!(app.get("/jwks.json").await.status, StatusCode::OK);
 }
 
 #[tokio::test]

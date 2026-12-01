@@ -9,6 +9,18 @@ pub fn open(path: &str) -> rusqlite::Result<Connection> {
         "PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;",
     )?;
     conn.execute_batch(include_str!("schema.sql"))?;
+    // CREATE TABLE IF NOT EXISTS leaves an older table as it was. Its rows have no browser, so none can be approved:
+    // they're at most ten minutes of pending requests.
+    let has_browser: bool = conn.query_row(
+        "SELECT count(*) > 0 FROM pragma_table_info('authorization_requests') WHERE name = 'browser'",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_browser {
+        conn.execute_batch(
+            "ALTER TABLE authorization_requests ADD COLUMN browser TEXT NOT NULL DEFAULT ''",
+        )?;
+    }
     Ok(conn)
 }
 
