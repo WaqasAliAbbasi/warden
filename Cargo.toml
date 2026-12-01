@@ -1,0 +1,26 @@
+[package]
+name = "warden"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+
+[dependencies]
+axum = "0.8.9"
+base64 = "0.23.1"
+ed25519-dalek = "3.0.0"
+rand = "0.8"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json"] }
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.11.3"
+tokio = { version = "1.54.1", features = ["full"] }
+tracing = "0.1.44"
+tracing-subscriber = "0.3.23"
+url = "2.5.9"
+uuid = { version = "1.29.3", features = ["v4", "serde"] }
+webauthn-rs = { version = "0.6.2", features = ["conditional-ui"] }
+
+[dev-dependencies]
+jsonwebtoken = { version = "12.0.0", features = ["rust_crypto"] }
+tower = { version = "0.5.3", features = ["util"] }
