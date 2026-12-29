@@ -17,3 +17,29 @@ jobs:
       - run: cargo test --locked
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo fmt --check
+
+  # The tests don't use the image, and a deploy that starts and then breaks isn't rolled
+  # back: so start it here first, before Renovate merges or a push deploys.
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: docker build --build-arg GIT_SHA=ci -t warden:ci .
+      - name: Smoke test
+        run: |
+          trap 'docker logs smoke' ERR
+          # As hub.yml runs it, with a throwaway key and an empty database.
+          docker run -d --name smoke -p 8080:3000 -m 64m --read-only --user 1000:1000 --tmpfs /app/data:uid=1000 \
+            -e PUBLIC_URL=https://warden.example -e DB_PATH=/app/data/warden.db \
+            -e SIGNING_KEY="$(openssl rand -base64 32)" \
+            -e RESOURCES='[{"name":"life","url":"https://life.example/mcp","scopes":["life:all"]}]' \
+            warden:ci
+          for _ in $(seq 1 30); do
+            sha=$(curl -fs http://localhost:8080/health | jq -r .sha || true)
+            [ "$sha" = ci ] && break
+            sleep 1
+          done
+          test "$sha" = ci
+          curl -fsS http://localhost:8080/jwks.json | jq -e '.keys | length > 0' >/dev/null
+          curl -fsS http://localhost:8080/.well-known/oauth-authorization-server | jq -e '.issuer == "https://warden.example"' >/dev/null
