@@ -1,6 +1,6 @@
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use rand::RngCore;
+use rand::TryRng;
 use sha2::{Digest, Sha256};
 
 pub fn now() -> i64 {
@@ -12,7 +12,9 @@ pub fn now() -> i64 {
 
 pub fn random_token() -> String {
     let mut bytes = [0u8; 32];
-    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    rand::rngs::SysRng
+        .try_fill_bytes(&mut bytes)
+        .expect("the system gives random bytes");
     b64url(&bytes)
 }
 
