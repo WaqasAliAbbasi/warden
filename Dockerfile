@@ -1,4 +1,4 @@
-FROM rust:1.90-bookworm AS build
+FROM rust:1.101-bookworm AS build
 WORKDIR /src
 # Dependencies first, against a stub main: this layer is cached until Cargo.toml or Cargo.lock change.
 COPY Cargo.toml Cargo.lock ./
