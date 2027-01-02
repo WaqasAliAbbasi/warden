@@ -1,0 +1,5 @@
+# A hijacked release is usually found and pulled within days, and this is the login for
+# everything: `cargo update` leaves newer ones alone, which makes Renovate's lock file
+# refresh safe to merge itself. What Cargo.lock already names still builds.
+[registry]
+global-min-publish-age = "3 days"

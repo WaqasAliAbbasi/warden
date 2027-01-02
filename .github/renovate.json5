@@ -13,11 +13,5 @@
       matchUpdateTypes: ["minor"],
       groupName: null,
     },
-    // The transitive crates, at whatever is newest: Cargo can't be told to skip
-    // releases that are days old until 1.100, and this is the login for everything.
-    {
-      matchUpdateTypes: ["lockFileMaintenance"],
-      automerge: false,
-    },
   ],
 }
